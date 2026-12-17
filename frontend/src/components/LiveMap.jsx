@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, memo } from 'react';
 import {
   MapContainer,
   TileLayer,
@@ -11,29 +11,26 @@ import L from 'leaflet';
 
 const DEFAULT_CENTER = [21.1458, 79.0882]; // Nagpur city center
 
-function createStoreIcon(label = 'S') {
-  return L.divIcon({
-    className: 'custom-store-marker',
-    html: `<div style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9999px;background:#1E203E;color:#FFFFFF;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(30,32,62,0.35);font-size:11px;font-weight:700;">${label}</div>`,
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-  });
-}
+const STORE_ICON = L.divIcon({
+  className: 'custom-store-marker',
+  html: `<div style="display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9999px;background:#1E203E;color:#FFFFFF;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(30,32,62,0.35);font-size:11px;font-weight:700;">S</div>`,
+  iconSize: [28, 28],
+  iconAnchor: [14, 14],
+});
 
-function createCustomerIcon() {
-  return L.divIcon({
-    className: 'custom-customer-marker',
-    html: `<div style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:9999px;background:#10B981;color:#FFFFFF;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(16,185,129,0.4);font-size:11px;font-weight:700;">C</div>`,
-    iconSize: [26, 26],
-    iconAnchor: [13, 13],
-  });
-}
+const CUSTOMER_ICON = L.divIcon({
+  className: 'custom-customer-marker',
+  html: `<div style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:9999px;background:#10B981;color:#FFFFFF;border:2.5px solid #FFFFFF;box-shadow:0 3px 10px rgba(16,185,129,0.4);font-size:11px;font-weight:700;">C</div>`,
+  iconSize: [26, 26],
+  iconAnchor: [13, 13],
+});
 
-function createRiderIcon(isSelected = false, isActive = false) {
-  const bg = isSelected ? '#E8556D' : isActive ? '#E8556D' : '#64748B';
-  const pulse = isActive || isSelected
-    ? `<span class="rider-pulse-ring" style="position:absolute;inset:0;border-radius:9999px;background:${bg};opacity:0.45;"></span>`
-    : '';
+function buildRiderIcon(isSelected, isActive) {
+  const bg = isSelected || isActive ? '#E8556D' : '#64748B';
+  const pulse =
+    isActive || isSelected
+      ? `<span class="rider-pulse-ring" style="position:absolute;inset:0;border-radius:9999px;background:${bg};opacity:0.45;"></span>`
+      : '';
   return L.divIcon({
     className: 'custom-rider-marker',
     html: `<div style="position:relative;width:32px;height:32px;display:flex;align-items:center;justify-content:center;">
@@ -46,6 +43,59 @@ function createRiderIcon(isSelected = false, isActive = false) {
     iconAnchor: [16, 16],
   });
 }
+
+// Pre-built rider icon variants so marker icons are never recreated on 1s ticks
+const RIDER_ICON_IDLE = buildRiderIcon(false, false);
+const RIDER_ICON_ACTIVE = buildRiderIcon(false, true);
+const RIDER_ICON_SELECTED = buildRiderIcon(true, true);
+
+const MemoizedStoreMarker = memo(function MemoizedStoreMarker({ store }) {
+  return (
+    <Marker position={[store.lat, store.lng]} icon={STORE_ICON}>
+      <Popup>
+        <div className="text-xs">
+          <p className="font-semibold">{store.name}</p>
+          <p className="text-slate-500">Store Hub #{store.id}</p>
+        </div>
+      </Popup>
+    </Marker>
+  );
+});
+
+const MemoizedRiderMarker = memo(function MemoizedRiderMarker({
+  rider,
+  isSelected,
+  onSelectRider,
+}) {
+  const hasActive = (rider.active_orders_count || 0) > 0;
+  const icon = isSelected
+    ? RIDER_ICON_SELECTED
+    : hasActive
+      ? RIDER_ICON_ACTIVE
+      : RIDER_ICON_IDLE;
+
+  const eventHandlers = useMemo(
+    () => ({
+      click: () => {
+        if (onSelectRider) onSelectRider(rider);
+      },
+    }),
+    [onSelectRider, rider]
+  );
+
+  return (
+    <Marker position={[rider.lat, rider.lng]} icon={icon} eventHandlers={eventHandlers}>
+      <Popup>
+        <div className="text-xs">
+          <p className="font-semibold">{rider.name}</p>
+          <p className="text-slate-500">
+            Active orders: {rider.active_orders_count || 0} / 2
+          </p>
+        </div>
+      </Popup>
+    </Marker>
+  );
+});
 
 function MapViewportSync({ focusKey, points }) {
   const map = useMap();
@@ -60,7 +110,7 @@ function MapViewportSync({ focusKey, points }) {
     if (bounds.isValid()) {
       map.fitBounds(bounds, { padding: [38, 38], maxZoom: 15, animate: true });
     }
-    // Only refit when selection/mode key changes so 1s ticks don't hijack pan/zoom
+    // Only refit when selection/mode key changes so 1s ticks update markers in-place
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusKey, map]);
 
@@ -68,21 +118,20 @@ function MapViewportSync({ focusKey, points }) {
 }
 
 /**
- * Reusable Leaflet map supporting:
+ * Reusable memoized Leaflet map supporting:
  * 1) Order Route view (single order: store -> rider -> customer with coral polyline)
  * 2) Fleet Tracking view (all stores + all riders; clicking rider opens their orders)
+ * 3) Self-Position view (single rider marker when rider has no active order selected)
  */
-export default function LiveMap({
+const LiveMap = memo(function LiveMap({
   order = null,
+  selfRider = null,
   stores = [],
   riders = [],
   selectedRiderId = null,
   onSelectRider = null,
   heightClass = 'h-72',
 }) {
-  const storeIcon = useMemo(() => createStoreIcon('S'), []);
-  const customerIcon = useMemo(() => createCustomerIcon(), []);
-
   const routeCoordinates = useMemo(() => {
     if (!order) return [];
     const pts = [];
@@ -114,19 +163,27 @@ export default function LiveMap({
       return pts;
     }
 
+    if (selfRider && Number.isFinite(selfRider.lat) && Number.isFinite(selfRider.lng)) {
+      return [[selfRider.lat, selfRider.lng]];
+    }
+
     const pts = [
       ...stores.map((s) => [s.lat, s.lng]),
       ...riders.map((r) => [r.lat, r.lng]),
     ];
     return pts.length > 0 ? pts : [DEFAULT_CENTER];
-  }, [order, stores, riders]);
+  }, [order, selfRider, stores, riders]);
 
   const focusKey = order
     ? `order-${order.id}-${order.status}`
-    : `fleet-${stores.length}-${riders.length}-${selectedRiderId || 'all'}`;
+    : selfRider
+      ? `self-${selfRider.id}`
+      : `fleet-${stores.length}-${riders.length}-${selectedRiderId || 'all'}`;
 
   return (
-    <div className={`relative w-full overflow-hidden rounded-2xl border border-lavender-200 ${heightClass}`}>
+    <div
+      className={`relative w-full overflow-hidden rounded-2xl border border-lavender-200 ${heightClass}`}
+    >
       <MapContainer
         center={viewportPoints[0] || DEFAULT_CENTER}
         zoom={13}
@@ -143,7 +200,7 @@ export default function LiveMap({
         {/* Single Order Mode */}
         {order && (
           <>
-            <Marker position={[order.store_lat, order.store_lng]} icon={storeIcon}>
+            <Marker position={[order.store_lat, order.store_lng]} icon={STORE_ICON}>
               <Popup>
                 <div className="text-xs">
                   <p className="font-semibold">{order.store_name}</p>
@@ -152,12 +209,13 @@ export default function LiveMap({
               </Popup>
             </Marker>
 
-            <Marker position={[order.customer_lat, order.customer_lng]} icon={customerIcon}>
+            <Marker position={[order.customer_lat, order.customer_lng]} icon={CUSTOMER_ICON}>
               <Popup>
                 <div className="text-xs">
                   <p className="font-semibold">Customer Drop-off</p>
                   <p className="text-slate-500">
-                    {Number(order.customer_lat).toFixed(4)}, {Number(order.customer_lng).toFixed(4)}
+                    {Number(order.customer_lat).toFixed(4)},{' '}
+                    {Number(order.customer_lng).toFixed(4)}
                   </p>
                 </div>
               </Popup>
@@ -166,11 +224,13 @@ export default function LiveMap({
             {Number.isFinite(order.rider_lat) && Number.isFinite(order.rider_lng) && (
               <Marker
                 position={[order.rider_lat, order.rider_lng]}
-                icon={createRiderIcon(true, true)}
+                icon={RIDER_ICON_SELECTED}
               >
                 <Popup>
                   <div className="text-xs">
-                    <p className="font-semibold">{order.rider_name || `Rider #${order.rider_id}`}</p>
+                    <p className="font-semibold">
+                      {order.rider_name || `Rider #${order.rider_id}`}
+                    </p>
                     <p className="text-slate-500">Live Rider Position</p>
                   </div>
                 </Popup>
@@ -184,53 +244,49 @@ export default function LiveMap({
                   color: '#E8556D',
                   weight: 4,
                   opacity: 0.9,
-                  dashArray: order.status === 'placed' || order.status === 'accepted' ? '8 8' : undefined,
+                  dashArray:
+                    order.status === 'placed' || order.status === 'accepted'
+                      ? '8 8'
+                      : undefined,
                 }}
               />
             )}
           </>
         )}
 
-        {/* Fleet Tracking Mode */}
+        {/* Rider Self-Position Mode (when no order is selected) */}
         {!order &&
-          stores.map((store) => (
-            <Marker key={`store-${store.id}`} position={[store.lat, store.lng]} icon={storeIcon}>
+          selfRider &&
+          Number.isFinite(selfRider.lat) &&
+          Number.isFinite(selfRider.lng) && (
+            <Marker position={[selfRider.lat, selfRider.lng]} icon={RIDER_ICON_SELECTED}>
               <Popup>
                 <div className="text-xs">
-                  <p className="font-semibold">{store.name}</p>
-                  <p className="text-slate-500">Store Hub #{store.id}</p>
+                  <p className="font-semibold">{selfRider.name}</p>
+                  <p className="text-slate-500">Your Current GPS Position</p>
                 </div>
               </Popup>
             </Marker>
-          ))}
+          )}
+
+        {/* Fleet Tracking Mode */}
+        {!order &&
+          !selfRider &&
+          stores.map((store) => <MemoizedStoreMarker key={`store-${store.id}`} store={store} />)}
 
         {!order &&
-          riders.map((rider) => {
-            const isSelected = selectedRiderId === rider.id;
-            const hasActive = (rider.active_orders_count || 0) > 0;
-            return (
-              <Marker
-                key={`rider-${rider.id}`}
-                position={[rider.lat, rider.lng]}
-                icon={createRiderIcon(isSelected, hasActive)}
-                eventHandlers={{
-                  click: () => {
-                    if (onSelectRider) onSelectRider(rider);
-                  },
-                }}
-              >
-                <Popup>
-                  <div className="text-xs">
-                    <p className="font-semibold">{rider.name}</p>
-                    <p className="text-slate-500">
-                      Active orders: {rider.active_orders_count || 0} / 2
-                    </p>
-                  </div>
-                </Popup>
-              </Marker>
-            );
-          })}
+          !selfRider &&
+          riders.map((rider) => (
+            <MemoizedRiderMarker
+              key={`rider-${rider.id}`}
+              rider={rider}
+              isSelected={selectedRiderId === rider.id}
+              onSelectRider={onSelectRider}
+            />
+          ))}
       </MapContainer>
     </div>
   );
-}
+});
+
+export default LiveMap;
