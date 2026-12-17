@@ -4,9 +4,10 @@ A full-stack food & grocery delivery operations console (inspired by Swiggy/Zoma
 
 ## Live Links & Demo
 
-- **Live Frontend (Vercel):** `https://your-vercel-app.vercel.app` _(placeholder)_
-- **Live Backend API (Render):** `https://your-render-api.onrender.com` _(placeholder)_
-- **Demo Video (4 min):** `https://youtu.be/your-demo-video-id` _(placeholder — script in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md))_
+- **Live Frontend (Vercel):** https://be-ram-delivery-management-console.vercel.app
+- **Live Backend API (Render):** https://beram-delivery-api.onrender.com
+- **Health Check:** https://beram-delivery-api.onrender.com/health
+- **Demo Video (4 min):** `https://youtu.be/your-demo-video-id` _(placeholder — record on live site using [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md))_
 
 ---
 
