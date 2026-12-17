@@ -5,7 +5,7 @@ const {
   ACTIVE_RIDER_STATUSES,
   MAX_ACTIVE_ORDERS_PER_RIDER,
   AppError,
-  assertTransition,
+  transitionOrder,
 } = require('./orderStateMachine');
 const { emitOrderEvent, emitRiderUpdated } = require('./socket.service');
 
@@ -65,6 +65,26 @@ async function getFormattedRider(client, riderId) {
 }
 
 /**
+ * Recomputes and persists a rider's `is_available` flag inside the active transaction
+ * strictly from their current count of active orders (< 2).
+ */
+async function syncRiderAvailabilityInTx(client, riderId) {
+  if (!riderId) return null;
+  const activeRes = await client.query(
+    `SELECT id FROM orders
+     WHERE rider_id = $1 AND status = ANY($2::text[])`,
+    [riderId, ACTIVE_RIDER_STATUSES]
+  );
+  const activeCount = activeRes.rows.length;
+  const isAvailable = activeCount < MAX_ACTIVE_ORDERS_PER_RIDER;
+  await client.query('UPDATE riders SET is_available = $1 WHERE id = $2', [
+    isAvailable,
+    riderId,
+  ]);
+  return { activeCount, isAvailable };
+}
+
+/**
  * Assigns a specific rider to an accepted order inside an open transaction.
  * Locks the rider row FOR UPDATE first so concurrent transactions cannot exceed
  * MAX_ACTIVE_ORDERS_PER_RIDER (2).
@@ -96,22 +116,10 @@ async function assignSpecificRiderInTx(client, orderId, riderId) {
     );
   }
 
-  // 3. Lock and validate the order
-  const orderRes = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
-  if (orderRes.rows.length === 0) {
-    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
-  }
-  const order = orderRes.rows[0];
-  assertTransition(order.status, ORDER_STATUSES.RIDER_ASSIGNED);
+  // 3. Transition order strictly through transitionOrder
+  await transitionOrder(client, orderId, ORDER_STATUSES.RIDER_ASSIGNED, { riderId });
 
-  // 4. Assign rider and update rider availability
-  await client.query(
-    `UPDATE orders
-     SET rider_id = $1, status = $2
-     WHERE id = $3`,
-    [riderId, ORDER_STATUSES.RIDER_ASSIGNED, orderId]
-  );
-
+  // 4. Persist updated availability (< 2 active orders)
   const newActiveCount = currentActiveCount + 1;
   const stillAvailable = newActiveCount < MAX_ACTIVE_ORDERS_PER_RIDER;
   await client.query('UPDATE riders SET is_available = $1 WHERE id = $2', [
@@ -142,7 +150,7 @@ async function assignNearestRiderInTx(client, order) {
   }
   const store = storeRes.rows[0];
 
-  // Lock available riders in deterministic order (by id) to avoid deadlocks
+  // Lock available riders in deterministic ID order so concurrent transactions serialize cleanly
   const ridersRes = await client.query(
     `SELECT r.id, r.user_id, r.lat, r.lng, r.is_available
      FROM riders r
@@ -198,12 +206,10 @@ async function assignNearestRiderInTx(client, order) {
   });
 
   const chosen = candidates[0];
-  await client.query(
-    `UPDATE orders
-     SET rider_id = $1, status = $2
-     WHERE id = $3`,
-    [chosen.id, ORDER_STATUSES.RIDER_ASSIGNED, order.id]
-  );
+
+  await transitionOrder(client, order.id, ORDER_STATUSES.RIDER_ASSIGNED, {
+    riderId: chosen.id,
+  });
 
   const newActiveCount = chosen.activeCount + 1;
   await client.query('UPDATE riders SET is_available = $1 WHERE id = $2', [
@@ -219,7 +225,8 @@ async function assignNearestRiderInTx(client, order) {
 }
 
 /**
- * Attempts to assign any waiting 'accepted' orders (oldest first) when riders free up.
+ * Retry queue: attempts to assign waiting 'accepted' orders (oldest first)
+ * whenever a rider frees up (via delivery or cancellation).
  */
 async function assignWaitingAcceptedOrders() {
   const assignments = await db.withTransaction(async (client) => {
@@ -256,6 +263,7 @@ module.exports = {
   ORDER_FULL_SELECT,
   getFormattedOrder,
   getFormattedRider,
+  syncRiderAvailabilityInTx,
   assignSpecificRiderInTx,
   assignNearestRiderInTx,
   assignWaitingAcceptedOrders,
