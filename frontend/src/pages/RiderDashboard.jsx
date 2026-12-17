@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { Bike, LogOut, Wifi, WifiOff, RefreshCw, MapPin } from 'lucide-react';
+import { Bike, LogOut, Wifi, WifiOff, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, createSocketConnection } from '../api/client';
 import OrderCard from '../components/OrderCard';
@@ -19,9 +19,12 @@ export default function RiderDashboard() {
   const [selectedOrderId, setSelectedOrderId] = useState(null);
   const [socketConnected, setSocketConnected] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [coldStartNotice, setColdStartNotice] = useState(false);
   const [error, setError] = useState('');
 
   const fetchRiderData = useCallback(async () => {
+    const slowTimer = setTimeout(() => setColdStartNotice(true), 2500);
+    setError('');
     try {
       const [profileRes, ordersRes] = await Promise.all([
         api.getRiderProfile(),
@@ -43,6 +46,8 @@ export default function RiderDashboard() {
         setError(err.message || 'Failed to load rider orders');
       }
     } finally {
+      clearTimeout(slowTimer);
+      setColdStartNotice(false);
       setLoading(false);
     }
   }, [logout]);
@@ -51,6 +56,7 @@ export default function RiderDashboard() {
     fetchRiderData();
   }, [fetchRiderData]);
 
+  // Primary channel: Socket.IO scoped to rider:<id>
   useEffect(() => {
     if (!token) return undefined;
     const socket = createSocketConnection(token);
@@ -92,8 +98,10 @@ export default function RiderDashboard() {
     };
   }, [token]);
 
+  // Polling every 5s ONLY as fallback when socket is disconnected
   useEffect(() => {
-    const id = setInterval(fetchRiderData, socketConnected ? 15000 : 4000);
+    if (socketConnected) return undefined;
+    const id = setInterval(fetchRiderData, 5000);
     return () => clearInterval(id);
   }, [socketConnected, fetchRiderData]);
 
@@ -144,7 +152,7 @@ export default function RiderDashboard() {
                 </>
               ) : (
                 <>
-                  <WifiOff className="h-3.5 w-3.5" /> Polling
+                  <WifiOff className="h-3.5 w-3.5" /> Polling (5s)
                 </>
               )}
             </span>
@@ -174,8 +182,13 @@ export default function RiderDashboard() {
         )}
 
         {loading ? (
-          <div className="rounded-2xl bg-white p-10 text-center text-sm text-slate-400 shadow-soft">
-            Loading your assigned orders...
+          <div className="flex flex-col items-center justify-center rounded-2xl bg-white p-10 text-center shadow-soft">
+            <div className="mb-3 h-7 w-7 animate-spin rounded-full border-4 border-lavender-200 border-t-coral-500" />
+            <p className="text-sm font-medium text-slate-500">
+              {coldStartNotice
+                ? 'Server is waking up... (free-tier cold start can take up to 30s)'
+                : 'Loading your assigned orders...'}
+            </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -202,7 +215,7 @@ export default function RiderDashboard() {
               )}
             </div>
 
-            {/* Right: Selected Order Live Route */}
+            {/* Right: Selected Order Live Route OR Rider Current Position Map */}
             <div className="lg:col-span-7">
               {selectedOrder ? (
                 <div className="space-y-4 rounded-2xl bg-white p-5 shadow-soft">
@@ -237,11 +250,18 @@ export default function RiderDashboard() {
                   <LiveMap order={selectedOrder} heightClass="h-80" />
                 </div>
               ) : (
-                <div className="flex h-80 flex-col items-center justify-center rounded-2xl bg-white p-8 text-center shadow-soft">
-                  <MapPin className="mb-2 h-8 w-8 text-coral-400" />
-                  <p className="text-sm font-semibold text-slate-700">
-                    Select an order to view navigation
-                  </p>
+                <div className="space-y-4 rounded-2xl bg-white p-5 shadow-soft">
+                  <div className="flex items-center justify-between border-b border-lavender-200 pb-3">
+                    <div>
+                      <h3 className="font-display text-base font-bold text-slate-900">
+                        Your Live Location
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        Standby mode — ready for automatic dispatch
+                      </p>
+                    </div>
+                  </div>
+                  <LiveMap selfRider={profile} heightClass="h-72" />
                 </div>
               )}
             </div>
