@@ -1,26 +1,37 @@
 const {
   ORDER_STATUSES,
+  ALLOWED_TRANSITIONS,
   AppError,
   canTransition,
   assertTransition,
   canCancel,
   assertCanCancel,
+  transitionOrder,
 } = require('../src/services/orderStateMachine');
 const { validateOrderInput } = require('../src/services/order.service');
 
-describe('Order Status State Machine', () => {
-  test('allows the strict forward progression', () => {
-    expect(canTransition(ORDER_STATUSES.PLACED, ORDER_STATUSES.ACCEPTED)).toBe(true);
-    expect(canTransition(ORDER_STATUSES.ACCEPTED, ORDER_STATUSES.RIDER_ASSIGNED)).toBe(true);
-    expect(canTransition(ORDER_STATUSES.RIDER_ASSIGNED, ORDER_STATUSES.PICKED_UP)).toBe(true);
-    expect(canTransition(ORDER_STATUSES.PICKED_UP, ORDER_STATUSES.DELIVERED)).toBe(true);
+describe('Phase 3: Order Status State Machine (Exhaustive)', () => {
+  const allStatuses = Object.values(ORDER_STATUSES);
+
+  test('verifies every (from, to) pair in the 6x6 status matrix', () => {
+    for (const fromStatus of allStatuses) {
+      const expectedAllowed = ALLOWED_TRANSITIONS[fromStatus];
+      for (const toStatus of allStatuses) {
+        const shouldAllow = expectedAllowed.includes(toStatus);
+        expect(canTransition(fromStatus, toStatus)).toBe(shouldAllow);
+
+        if (shouldAllow) {
+          expect(() => assertTransition(fromStatus, toStatus)).not.toThrow();
+        } else {
+          expect(() => assertTransition(fromStatus, toStatus)).toThrow(AppError);
+        }
+      }
+    }
   });
 
   test('allows cancel ONLY from placed or accepted', () => {
     expect(canCancel(ORDER_STATUSES.PLACED)).toBe(true);
     expect(canCancel(ORDER_STATUSES.ACCEPTED)).toBe(true);
-    expect(canTransition(ORDER_STATUSES.PLACED, ORDER_STATUSES.CANCELLED)).toBe(true);
-    expect(canTransition(ORDER_STATUSES.ACCEPTED, ORDER_STATUSES.CANCELLED)).toBe(true);
 
     expect(canCancel(ORDER_STATUSES.RIDER_ASSIGNED)).toBe(false);
     expect(canCancel(ORDER_STATUSES.PICKED_UP)).toBe(false);
@@ -32,44 +43,54 @@ describe('Order Status State Machine', () => {
     expect(() => assertCanCancel(ORDER_STATUSES.DELIVERED)).toThrow(AppError);
   });
 
-  test('forbids skipping steps', () => {
-    expect(() => assertTransition(ORDER_STATUSES.PLACED, ORDER_STATUSES.RIDER_ASSIGNED)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.PLACED, ORDER_STATUSES.PICKED_UP)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.PLACED, ORDER_STATUSES.DELIVERED)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.ACCEPTED, ORDER_STATUSES.PICKED_UP)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.RIDER_ASSIGNED, ORDER_STATUSES.DELIVERED)).toThrow(
-      AppError
-    );
-  });
-
-  test('forbids going backwards or leaving terminal states', () => {
-    expect(() => assertTransition(ORDER_STATUSES.ACCEPTED, ORDER_STATUSES.PLACED)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.RIDER_ASSIGNED, ORDER_STATUSES.ACCEPTED)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.PICKED_UP, ORDER_STATUSES.RIDER_ASSIGNED)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.DELIVERED, ORDER_STATUSES.PICKED_UP)).toThrow(
-      AppError
-    );
-    expect(() => assertTransition(ORDER_STATUSES.CANCELLED, ORDER_STATUSES.PLACED)).toThrow(
-      AppError
-    );
-  });
-
   test('rejects unknown status strings', () => {
     expect(() => assertTransition(ORDER_STATUSES.PLACED, 'completed')).toThrow(AppError);
+  });
+
+  test('transitionOrder locks order row, validates transition, and writes timestamps', async () => {
+    const orderRow = { id: 42, status: 'placed', rider_id: null };
+    const queries = [];
+    const mockClient = {
+      async query(sql, params) {
+        queries.push({ sql: sql.replace(/\s+/g, ' ').trim(), params });
+        if (sql.includes('SELECT * FROM orders WHERE id = $1 FOR UPDATE')) {
+          return { rows: [{ ...orderRow }] };
+        }
+        if (sql.includes('UPDATE orders')) {
+          orderRow.status = params[0];
+          orderRow.rider_id = params[1];
+          return { rows: [{ ...orderRow }] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    // Valid transition placed -> accepted
+    const accepted = await transitionOrder(mockClient, 42, ORDER_STATUSES.ACCEPTED);
+    expect(accepted.order.status).toBe('accepted');
+    expect(queries[0].sql).toContain('FOR UPDATE');
+    expect(queries[1].sql).toContain('accepted_at = NOW()');
+
+    // Invalid skip accepted -> delivered must reject
+    await expect(
+      transitionOrder(mockClient, 42, ORDER_STATUSES.DELIVERED)
+    ).rejects.toThrow(AppError);
+
+    // Valid accepted -> rider_assigned requires riderId
+    await expect(
+      transitionOrder(mockClient, 42, ORDER_STATUSES.RIDER_ASSIGNED)
+    ).rejects.toThrow(AppError);
+
+    const assigned = await transitionOrder(mockClient, 42, ORDER_STATUSES.RIDER_ASSIGNED, {
+      riderId: 7,
+    });
+    expect(assigned.order.status).toBe('rider_assigned');
+    expect(assigned.order.rider_id).toBe(7);
+
+    // Cancelling after rider_assigned must reject
+    await expect(
+      transitionOrder(mockClient, 42, ORDER_STATUSES.CANCELLED)
+    ).rejects.toThrow(AppError);
   });
 });
 

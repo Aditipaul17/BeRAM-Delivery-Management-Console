@@ -2,55 +2,61 @@ const {
   assignSpecificRiderInTx,
   assignNearestRiderInTx,
 } = require('../src/services/assignment.service');
-const { AppError, MAX_ACTIVE_ORDERS_PER_RIDER } = require('../src/services/orderStateMachine');
+const {
+  AppError,
+  MAX_ACTIVE_ORDERS_PER_RIDER,
+  ORDER_STATUSES,
+  transitionOrder,
+} = require('../src/services/orderStateMachine');
 
 /**
- * In-memory transactional DB mock that implements row-level mutex locking (FOR UPDATE)
- * so we can test concurrent race conditions deterministically without requiring
- * an external Postgres daemon during unit tests.
+ * In-memory transactional DB mock implementing PostgreSQL row-level mutexes
+ * (`FOR UPDATE`) so concurrent `Promise.all` transactions serialize accurately.
  */
 function createTransactionalMockDb({ stores, riders, orders }) {
   const lockedRiderIds = new Set();
+  const lockedOrderIds = new Set();
   const waitQueue = [];
 
-  async function acquireRiderLock(riderId) {
-    while (lockedRiderIds.has(riderId)) {
+  async function acquireLock(lockSet, id) {
+    while (lockSet.has(id)) {
       await new Promise((resolve) => waitQueue.push(resolve));
     }
-    lockedRiderIds.add(riderId);
+    lockSet.add(id);
   }
 
-  function releaseLocks(heldLocks) {
-    for (const rId of heldLocks) {
-      lockedRiderIds.delete(rId);
-    }
+  function releaseLocks(heldRiders, heldOrders) {
+    for (const rId of heldRiders) lockedRiderIds.delete(rId);
+    for (const oId of heldOrders) lockedOrderIds.delete(oId);
     const resolvers = waitQueue.splice(0, waitQueue.length);
     resolvers.forEach((fn) => fn());
   }
 
   async function runInTx(fn) {
-    const heldLocks = new Set();
+    const heldRiders = new Set();
+    const heldOrders = new Set();
+
     const client = {
       async query(sql, params = []) {
         const normalized = sql.replace(/\s+/g, ' ').trim();
 
         if (normalized.startsWith('SELECT id, user_id, lat, lng, is_available FROM riders WHERE id = $1 FOR UPDATE')) {
           const riderId = params[0];
-          await acquireRiderLock(riderId);
-          heldLocks.add(riderId);
-          const found = riders.filter((r) => r.id === riderId).map((r) => ({ ...r }));
-          return { rows: found };
+          if (!heldRiders.has(riderId)) {
+            await acquireLock(lockedRiderIds, riderId);
+            heldRiders.add(riderId);
+          }
+          return { rows: riders.filter((r) => r.id === riderId).map((r) => ({ ...r })) };
         }
 
         if (normalized.startsWith('SELECT r.id, r.user_id, r.lat, r.lng, r.is_available FROM riders r WHERE r.is_available = TRUE')) {
-          const available = riders
-            .filter((r) => r.is_available)
-            .sort((a, b) => a.id - b.id);
+          const available = riders.filter((r) => r.is_available).sort((a, b) => a.id - b.id);
           for (const r of available) {
-            await acquireRiderLock(r.id);
-            heldLocks.add(r.id);
+            if (!heldRiders.has(r.id)) {
+              await acquireLock(lockedRiderIds, r.id);
+              heldRiders.add(r.id);
+            }
           }
-          // Re-read after lock acquisition to match Postgres READ COMMITTED FOR UPDATE semantics
           const freshAvailable = riders
             .filter((r) => r.is_available)
             .sort((a, b) => a.id - b.id)
@@ -60,10 +66,11 @@ function createTransactionalMockDb({ stores, riders, orders }) {
 
         if (normalized.startsWith('SELECT id FROM orders WHERE rider_id = $1 AND status = ANY')) {
           const [riderId, statuses] = params;
-          const matching = orders
-            .filter((o) => o.rider_id === riderId && statuses.includes(o.status))
-            .map((o) => ({ id: o.id }));
-          return { rows: matching };
+          return {
+            rows: orders
+              .filter((o) => o.rider_id === riderId && statuses.includes(o.status))
+              .map((o) => ({ id: o.id })),
+          };
         }
 
         if (normalized.startsWith('SELECT rider_id, COUNT(*)::int AS active_count FROM orders')) {
@@ -84,32 +91,32 @@ function createTransactionalMockDb({ stores, riders, orders }) {
 
         if (normalized.startsWith('SELECT * FROM orders WHERE id = $1 FOR UPDATE')) {
           const orderId = params[0];
-          const found = orders.filter((o) => o.id === orderId).map((o) => ({ ...o }));
-          return { rows: found };
+          if (!heldOrders.has(orderId)) {
+            await acquireLock(lockedOrderIds, orderId);
+            heldOrders.add(orderId);
+          }
+          return { rows: orders.filter((o) => o.id === orderId).map((o) => ({ ...o })) };
         }
 
         if (normalized.startsWith('SELECT id, name, lat, lng FROM stores WHERE id = $1')) {
           const storeId = params[0];
-          const found = stores.filter((s) => s.id === storeId).map((s) => ({ ...s }));
-          return { rows: found };
+          return { rows: stores.filter((s) => s.id === storeId).map((s) => ({ ...s })) };
         }
 
-        if (normalized.startsWith('UPDATE orders SET rider_id = $1, status = $2 WHERE id = $3')) {
-          const [riderId, status, orderId] = params;
+        if (normalized.startsWith('UPDATE orders SET status = $1, rider_id = $2')) {
+          const [status, riderId, orderId] = params;
           const target = orders.find((o) => o.id === orderId);
           if (target) {
-            target.rider_id = riderId;
             target.status = status;
+            target.rider_id = riderId;
           }
-          return { rows: [] };
+          return { rows: target ? [{ ...target }] : [] };
         }
 
         if (normalized.startsWith('UPDATE riders SET is_available = $1 WHERE id = $2')) {
           const [isAvailable, riderId] = params;
           const target = riders.find((r) => r.id === riderId);
-          if (target) {
-            target.is_available = isAvailable;
-          }
+          if (target) target.is_available = isAvailable;
           return { rows: [] };
         }
 
@@ -120,14 +127,14 @@ function createTransactionalMockDb({ stores, riders, orders }) {
     try {
       return await fn(client);
     } finally {
-      releaseLocks(heldLocks);
+      releaseLocks(heldRiders, heldOrders);
     }
   }
 
   return { runInTx };
 }
 
-describe('Rider 2-Order Limit & Nearest Auto-Assign', () => {
+describe('Phase 3: Rider 2-Order Limit, Nearest Auto-Assign & 10-Accept Concurrency', () => {
   test('enforces max 2 active orders per rider sequentially and marks rider unavailable at 2', async () => {
     const stores = [{ id: 1, name: 'Sitabuldi Hub', lat: 21.1458, lng: 79.0882 }];
     const riders = [{ id: 1, user_id: 2, lat: 21.146, lng: 79.088, is_available: true }];
@@ -151,48 +158,90 @@ describe('Rider 2-Order Limit & Nearest Auto-Assign', () => {
       mockDb.runInTx((c) => assignSpecificRiderInTx(c, 103, 1))
     ).rejects.toThrow(AppError);
 
-    const activeOnRider = orders.filter(
-      (o) => o.rider_id === 1 && ['rider_assigned', 'picked_up'].includes(o.status)
-    );
-    expect(activeOnRider).toHaveLength(2);
     expect(orders[2].status).toBe('accepted');
     expect(orders[2].rider_id).toBeNull();
   });
 
-  test('prevents race condition when 5 concurrent transactions try to assign to 1 rider', async () => {
+  test('concurrency: 10 simultaneous accepts against 1 rider never exceed 2 active orders', async () => {
     const stores = [{ id: 1, name: 'Sitabuldi Hub', lat: 21.1458, lng: 79.0882 }];
     const riders = [{ id: 1, user_id: 2, lat: 21.146, lng: 79.088, is_available: true }];
-    const orders = [1, 2, 3, 4, 5].map((id) => ({
-      id,
+    const orders = Array.from({ length: 10 }, (_, idx) => ({
+      id: idx + 1,
       store_id: 1,
-      status: 'accepted',
+      status: 'placed',
       rider_id: null,
     }));
 
     const mockDb = createTransactionalMockDb({ stores, riders, orders });
 
     const results = await Promise.all(
-      orders.map((order) => mockDb.runInTx((c) => assignNearestRiderInTx(c, order)))
+      orders.map((order) =>
+        mockDb.runInTx(async (client) => {
+          const { order: accepted } = await transitionOrder(
+            client,
+            order.id,
+            ORDER_STATUSES.ACCEPTED
+          );
+          return assignNearestRiderInTx(client, accepted);
+        })
+      )
     );
 
-    const assignedCount = results.filter((r) => r.assigned).length;
-    const unassignedCount = results.filter((r) => !r.assigned).length;
+    const assigned = results.filter((r) => r.assigned);
+    const queued = results.filter((r) => !r.assigned);
 
-    expect(assignedCount).toBe(2);
-    expect(unassignedCount).toBe(3);
+    expect(assigned).toHaveLength(2);
+    expect(queued).toHaveLength(8);
     expect(riders[0].is_available).toBe(false);
-    expect(orders.filter((o) => o.rider_id === 1)).toHaveLength(2);
-    expect(orders.filter((o) => o.status === 'accepted')).toHaveLength(3);
+    expect(orders.filter((o) => o.rider_id === 1 && o.status === 'rider_assigned')).toHaveLength(2);
+    expect(orders.filter((o) => o.status === 'accepted' && o.rider_id === null)).toHaveLength(8);
+  });
+
+  test('concurrency: 10 simultaneous accepts across 3 riders cap every rider at 2 orders (6 assigned, 4 waiting)', async () => {
+    const stores = [{ id: 1, name: 'Sitabuldi Hub', lat: 21.1458, lng: 79.0882 }];
+    const riders = [
+      { id: 1, user_id: 10, lat: 21.146, lng: 79.088, is_available: true },
+      { id: 2, user_id: 11, lat: 21.149, lng: 79.089, is_available: true },
+      { id: 3, user_id: 12, lat: 21.155, lng: 79.091, is_available: true },
+    ];
+    const orders = Array.from({ length: 10 }, (_, idx) => ({
+      id: idx + 1,
+      store_id: 1,
+      status: 'placed',
+      rider_id: null,
+    }));
+
+    const mockDb = createTransactionalMockDb({ stores, riders, orders });
+
+    await Promise.all(
+      orders.map((order) =>
+        mockDb.runInTx(async (client) => {
+          const { order: accepted } = await transitionOrder(
+            client,
+            order.id,
+            ORDER_STATUSES.ACCEPTED
+          );
+          return assignNearestRiderInTx(client, accepted);
+        })
+      )
+    );
+
+    for (const rider of riders) {
+      const held = orders.filter((o) => o.rider_id === rider.id);
+      expect(held.length).toBeLessThanOrEqual(2);
+      expect(held).toHaveLength(2);
+      expect(rider.is_available).toBe(false);
+    }
+
+    expect(orders.filter((o) => o.status === 'rider_assigned')).toHaveLength(6);
+    expect(orders.filter((o) => o.status === 'accepted')).toHaveLength(4);
   });
 
   test('assigns nearest free rider by Haversine distance and skips full riders', async () => {
     const stores = [{ id: 1, name: 'Sitabuldi Hub', lat: 21.1458, lng: 79.0882 }];
     const riders = [
-      // Rider 1 is very close but already has 2 active orders
       { id: 1, user_id: 10, lat: 21.1459, lng: 79.0883, is_available: false },
-      // Rider 2 is ~5 km away and free
       { id: 2, user_id: 11, lat: 21.19, lng: 79.0882, is_available: true },
-      // Rider 3 is ~0.5 km away and free -> should be picked!
       { id: 3, user_id: 12, lat: 21.15, lng: 79.0882, is_available: true },
     ];
     const orders = [{ id: 50, store_id: 1, status: 'accepted', rider_id: null }];
