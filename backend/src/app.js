@@ -22,7 +22,7 @@ app.use(helmet());
 // Restrict CORS strictly to configured FRONTEND_URL origin(s)
 const allowedOrigins = config.frontendUrl
   .split(',')
-  .map((o) => o.trim())
+  .map((o) => o.trim().replace(/\/$/, ''))
   .filter(Boolean);
 
 app.use(

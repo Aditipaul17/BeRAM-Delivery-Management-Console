@@ -7,7 +7,7 @@ let io = null;
 function getAllowedSocketOrigins() {
   return config.frontendUrl
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/$/, ''))
     .filter(Boolean);
 }
 
