@@ -7,6 +7,9 @@ import {
   Columns3,
   LayoutGrid,
   RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  AlertCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, createSocketConnection } from '../api/client';
@@ -20,12 +23,17 @@ import ReportsView from '../components/ReportsView';
 import CreateOrderModal from '../components/CreateOrderModal';
 import { ACTIVE_ORDER_STATUSES } from '../utils/format';
 
+const PAGE_SIZE = 24;
+
 export default function AdminDashboard() {
   const { user, token, logout } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [orders, setOrders] = useState([]);
+  const [pagination, setPagination] = useState({ page: 1, limit: PAGE_SIZE, total: 0, totalPages: 1 });
+  const [currentPage, setCurrentPage] = useState(1);
+
   const [riders, setRiders] = useState([]);
   const [stores, setStores] = useState([]);
   const [stats, setStats] = useState(null);
@@ -44,33 +52,60 @@ export default function AdminDashboard() {
   const [toast, setToast] = useState(null);
   const [socketConnected, setSocketConnected] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [coldStartNotice, setColdStartNotice] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   const showToast = useCallback((message, type = 'success') => {
     setToast({ message, type });
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 3500);
+    }, 4000);
   }, []);
 
+  const buildOrdersQueryParams = useCallback(() => {
+    if (dashboardMode === 'kanban') {
+      return { page: 1, limit: 250 };
+    }
+    const params = {
+      page: currentPage,
+      limit: PAGE_SIZE,
+    };
+    if (filterChip === 'active') params.activeOnly = true;
+    if (filterChip === 'inactive') params.activeOnly = false;
+    if (statusFilter !== 'all') params.status = statusFilter;
+    if (searchQuery.trim()) params.search = searchQuery.trim();
+    return params;
+  }, [dashboardMode, currentPage, filterChip, statusFilter, searchQuery]);
+
   const fetchAllData = useCallback(async () => {
+    const slowTimer = setTimeout(() => setColdStartNotice(true), 2500);
+    setLoadError('');
     try {
       const [ordersRes, ridersRes, storesRes, statsRes] = await Promise.all([
-        api.getOrders(),
+        api.getOrders(buildOrdersQueryParams()),
         api.getRiders(),
         api.getStores(),
         api.getStats(),
       ]);
-      setOrders(ordersRes.orders || []);
+
+      const fetchedOrders = ordersRes.orders || [];
+      setOrders(fetchedOrders);
+      setPagination(
+        ordersRes.pagination || {
+          page: 1,
+          limit: PAGE_SIZE,
+          total: fetchedOrders.length,
+          totalPages: 1,
+        }
+      );
       setRiders(ridersRes.riders || []);
       setStores(storesRes.stores || []);
       setStats(statsRes);
 
       setSelectedOrderId((prev) => {
-        if (prev && ordersRes.orders?.some((o) => o.id === prev)) return prev;
-        const firstActive = ordersRes.orders?.find((o) =>
-          ACTIVE_ORDER_STATUSES.includes(o.status)
-        );
-        return firstActive?.id || ordersRes.orders?.[0]?.id || null;
+        if (prev && fetchedOrders.some((o) => o.id === prev)) return prev;
+        const firstActive = fetchedOrders.find((o) => ACTIVE_ORDER_STATUSES.includes(o.status));
+        return firstActive?.id || fetchedOrders[0]?.id || null;
       });
 
       setSelectedRiderId((prev) => {
@@ -81,24 +116,36 @@ export default function AdminDashboard() {
       if (err.status === 401) {
         logout();
       } else {
-        showToast(err.message || 'Failed to refresh data', 'error');
+        setLoadError(err.message || 'Failed to connect to server');
       }
     } finally {
+      clearTimeout(slowTimer);
+      setColdStartNotice(false);
       setLoading(false);
     }
-  }, [logout, showToast]);
+  }, [buildOrdersQueryParams, logout]);
+
+  // Reset page to 1 when filters/search change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filterChip, statusFilter, searchQuery, dashboardMode]);
 
   useEffect(() => {
     fetchAllData();
   }, [fetchAllData]);
 
-  // Real-time Socket.IO connection + polling fallback
+  // Primary channel: Socket.IO real-time updates (no duplicate polling while connected)
   useEffect(() => {
     if (!token) return undefined;
     const socket = createSocketConnection(token);
 
-    socket.on('connect', () => setSocketConnected(true));
-    socket.on('disconnect', () => setSocketConnected(false));
+    socket.on('connect', () => {
+      setSocketConnected(true);
+    });
+
+    socket.on('disconnect', () => {
+      setSocketConnected(false);
+    });
 
     socket.on('order:created', (newOrder) => {
       setOrders((prev) => {
@@ -152,12 +199,12 @@ export default function AdminDashboard() {
     };
   }, [token]);
 
-  // Polling fallback (every 5s when socket disconnected, or 15s soft sync)
+  // Fallback polling ONLY when Socket.IO is disconnected (every 5s)
   useEffect(() => {
-    const intervalMs = socketConnected ? 15000 : 4000;
+    if (socketConnected) return undefined;
     const id = setInterval(() => {
       fetchAllData();
-    }, intervalMs);
+    }, 5000);
     return () => clearInterval(id);
   }, [socketConnected, fetchAllData]);
 
@@ -167,13 +214,20 @@ export default function AdminDashboard() {
     try {
       const res = await api.acceptOrder(orderId);
       setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
-      const msg = res.order.rider_name
-        ? `Order #${orderId} accepted & assigned to ${res.order.rider_name}`
-        : `Order #${orderId} accepted (queued for next free rider)`;
-      showToast(msg, 'success');
+      if (res.order.rider_name) {
+        showToast(
+          `Order #${orderId} accepted & assigned to ${res.order.rider_name}`,
+          'success'
+        );
+      } else {
+        showToast(
+          `Order #${orderId} accepted — No rider available right now, queued for auto-assign`,
+          'warning'
+        );
+      }
       fetchAllData();
     } catch (err) {
-      showToast(err.message, 'error');
+      showToast(err.message || 'Accept action failed', 'error');
     } finally {
       setActionLoadingId(null);
     }
@@ -187,7 +241,7 @@ export default function AdminDashboard() {
       showToast(`Order #${orderId} cancelled`, 'success');
       fetchAllData();
     } catch (err) {
-      showToast(err.message, 'error');
+      showToast(err.message || 'Cancel action failed', 'error');
     } finally {
       setActionLoadingId(null);
     }
@@ -195,38 +249,26 @@ export default function AdminDashboard() {
 
   async function handleCreateOrder(payload) {
     const res = await api.createOrder(payload);
-    setOrders((prev) => [res.order, ...prev]);
+    setOrders((prev) => {
+      if (prev.some((o) => o.id === res.order.id)) return prev;
+      return [res.order, ...prev];
+    });
     setSelectedOrderId(res.order.id);
     setActiveTab('orders');
     showToast(`Order #${res.order.id} placed`, 'success');
     fetchAllData();
   }
 
-  // Computed counts and filtered lists
-  const activeOrdersList = useMemo(
-    () => orders.filter((o) => ACTIVE_ORDER_STATUSES.includes(o.status)),
-    [orders]
-  );
-  const inactiveOrdersList = useMemo(
-    () => orders.filter((o) => !ACTIVE_ORDER_STATUSES.includes(o.status)),
-    [orders]
-  );
-
-  const filteredOrders = useMemo(() => {
-    return orders.filter((o) => {
-      if (filterChip === 'active' && !ACTIVE_ORDER_STATUSES.includes(o.status)) return false;
-      if (filterChip === 'inactive' && ACTIVE_ORDER_STATUSES.includes(o.status)) return false;
-      if (statusFilter !== 'all' && o.status !== statusFilter) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchId = `ord-${String(o.id).padStart(4, '0')}`.includes(q) || String(o.id).includes(q);
-        const matchStore = (o.store_name || '').toLowerCase().includes(q);
-        const matchRider = (o.rider_name || '').toLowerCase().includes(q);
-        if (!matchId && !matchStore && !matchRider) return false;
-      }
-      return true;
-    });
-  }, [orders, filterChip, statusFilter, searchQuery]);
+  // Stats-backed chip counts across the full 200+ dataset
+  const statusCounts = stats?.statusCounts || {};
+  const totalActiveCount =
+    (statusCounts.placed || 0) +
+    (statusCounts.accepted || 0) +
+    (statusCounts.rider_assigned || 0) +
+    (statusCounts.picked_up || 0);
+  const totalInactiveCount =
+    (statusCounts.delivered || 0) + (statusCounts.cancelled || 0);
+  const totalAllCount = stats?.summary?.total_orders ?? orders.length;
 
   const filteredRiders = useMemo(() => {
     return riders.filter((r) => {
@@ -251,10 +293,8 @@ export default function AdminDashboard() {
     [riders, selectedRiderId]
   );
 
-  const placedCount = orders.filter((o) => o.status === 'placed').length;
-
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-[#F4F4FA]">
+    <div className="flex min-h-screen w-full flex-col overflow-x-hidden bg-[#F4F4FA] lg:h-screen lg:flex-row lg:overflow-hidden">
       {/* Left Sidebar */}
       <Sidebar
         user={user}
@@ -263,16 +303,16 @@ export default function AdminDashboard() {
         onCreateOrderClick={() => setCreateModalOpen(true)}
         onLogout={logout}
         badges={{
-          orders: placedCount,
-          tracking: activeOrdersList.length,
+          orders: statusCounts.placed || 0,
+          tracking: totalActiveCount,
         }}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
       {/* Main Content Area */}
-      <main className="flex flex-1 flex-col overflow-hidden p-4 lg:p-6">
-        {/* Top Bar (Mobile menu + live connection pill + toast) */}
+      <main className="flex flex-1 flex-col p-4 lg:overflow-hidden lg:p-6">
+        {/* Top Bar */}
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
@@ -284,17 +324,17 @@ export default function AdminDashboard() {
               <Menu className="h-5 w-5" />
             </button>
             <div>
-              <h1 className="font-display text-xl font-bold capitalize text-slate-900">
+              <h1 className="font-display text-lg font-bold capitalize text-slate-900 sm:text-xl">
                 {activeTab === 'dashboard' ? 'Operations Overview' : activeTab}
               </h1>
               <p className="text-xs text-slate-400">
-                Nagpur City Fleet · {activeOrdersList.length} active deliveries ·{' '}
+                Nagpur Fleet · {totalActiveCount} active ·{' '}
                 {riders.filter((r) => r.is_available).length}/{riders.length} riders free
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {(activeTab === 'dashboard' || activeTab === 'orders') && (
               <div className="flex rounded-xl bg-white p-1 shadow-card">
                 <button
@@ -346,7 +386,7 @@ export default function AdminDashboard() {
                 </>
               ) : (
                 <>
-                  <WifiOff className="h-3.5 w-3.5" /> Polling
+                  <WifiOff className="h-3.5 w-3.5" /> Polling (5s)
                 </>
               )}
             </span>
@@ -359,24 +399,43 @@ export default function AdminDashboard() {
             className={`mb-3 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-card ${
               toast.type === 'error'
                 ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
-                : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                : toast.type === 'warning'
+                  ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                  : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
             }`}
           >
             {toast.message}
           </div>
         )}
 
-        {/* View Content */}
+        {/* Loading / Cold-start / Error States */}
         {loading ? (
-          <div className="flex flex-1 items-center justify-center rounded-2xl bg-white text-sm text-slate-400 shadow-soft">
-            Loading Delivery Management Console...
+          <div className="flex flex-1 flex-col items-center justify-center rounded-2xl bg-white p-8 text-center shadow-soft">
+            <div className="mb-3 h-8 w-8 animate-spin rounded-full border-4 border-lavender-200 border-t-coral-500" />
+            <p className="text-sm font-semibold text-slate-700">
+              {coldStartNotice
+                ? 'Server is waking up... (free-tier cold start can take up to 30s)'
+                : 'Loading Delivery Management Console...'}
+            </p>
+          </div>
+        ) : loadError && orders.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center rounded-2xl bg-white p-8 text-center shadow-soft">
+            <AlertCircle className="mb-3 h-9 w-9 text-rose-500" />
+            <p className="text-sm font-semibold text-slate-800">{loadError}</p>
+            <button
+              type="button"
+              onClick={fetchAllData}
+              className="mt-4 rounded-xl bg-coral-500 px-4 py-2 text-xs font-semibold text-white shadow-coral"
+            >
+              Retry Connection
+            </button>
           </div>
         ) : activeTab === 'reports' ? (
           <div className="flex-1 overflow-y-auto pr-1">
             <ReportsView stats={stats} />
           </div>
         ) : activeTab === 'tracking' ? (
-          <div className="grid flex-1 grid-cols-1 gap-5 overflow-hidden lg:grid-cols-12">
+          <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12 lg:overflow-hidden">
             <div className="flex flex-col rounded-2xl bg-white p-4 shadow-soft lg:col-span-7">
               <div className="mb-3 flex items-center justify-between">
                 <div>
@@ -391,18 +450,18 @@ export default function AdminDashboard() {
                   {riders.length} Riders · {stores.length} Stores
                 </span>
               </div>
-              <div className="flex-1 min-h-[360px]">
+              <div className="min-h-[340px] flex-1">
                 <LiveMap
                   stores={stores}
                   riders={riders}
                   selectedRiderId={selectedRiderId}
                   onSelectRider={(r) => setSelectedRiderId(r.id)}
-                  heightClass="h-full min-h-[360px]"
+                  heightClass="h-full min-h-[340px]"
                 />
               </div>
             </div>
 
-            <div className="overflow-y-auto lg:col-span-5">
+            <div className="lg:col-span-5 lg:overflow-y-auto">
               <RiderDetailPanel
                 rider={selectedRider}
                 onSelectOrder={(order) => {
@@ -428,10 +487,9 @@ export default function AdminDashboard() {
           </div>
         ) : (
           /* Three-Column Split View: Middle Card List + Right Detail Panel */
-          <div className="grid flex-1 grid-cols-1 gap-5 overflow-hidden lg:grid-cols-12">
-            {/* Middle Column: Search + Filter Chips + Scrollable Cards */}
-            <section className="flex flex-col overflow-hidden lg:col-span-5">
-              {/* Filter Bar */}
+          <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12 lg:overflow-hidden">
+            {/* Middle Column: Search + Filter Chips + Paginated Cards */}
+            <section className="flex flex-col lg:col-span-5 lg:overflow-hidden">
               <div className="mb-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -442,7 +500,7 @@ export default function AdminDashboard() {
                         count:
                           activeTab === 'riders'
                             ? riders.filter((r) => (r.active_orders_count || 0) > 0).length
-                            : activeOrdersList.length,
+                            : totalActiveCount,
                       },
                       {
                         id: 'inactive',
@@ -450,12 +508,12 @@ export default function AdminDashboard() {
                         count:
                           activeTab === 'riders'
                             ? riders.filter((r) => (r.active_orders_count || 0) === 0).length
-                            : inactiveOrdersList.length,
+                            : totalInactiveCount,
                       },
                       {
                         id: 'all',
                         label: 'All',
-                        count: activeTab === 'riders' ? riders.length : orders.length,
+                        count: activeTab === 'riders' ? riders.length : totalAllCount,
                       },
                     ].map((chip) => {
                       const isActive = filterChip === chip.id;
@@ -591,20 +649,58 @@ export default function AdminDashboard() {
                         </button>
                       );
                     })}
+                    {filteredRiders.length === 0 && (
+                      <div className="col-span-full rounded-2xl bg-white p-8 text-center text-xs text-slate-400 shadow-card">
+                        No riders match the current filter.
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
-                    {filteredOrders.slice(0, 60).map((order) => (
-                      <OrderCard
-                        key={order.id}
-                        order={order}
-                        selected={selectedOrderId === order.id}
-                        onClick={() => setSelectedOrderId(order.id)}
-                      />
-                    ))}
-                    {filteredOrders.length === 0 && (
-                      <div className="col-span-full rounded-2xl bg-white p-8 text-center text-xs text-slate-400 shadow-card">
-                        No orders match the current filter.
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+                      {orders.map((order) => (
+                        <OrderCard
+                          key={order.id}
+                          order={order}
+                          selected={selectedOrderId === order.id}
+                          onClick={() => setSelectedOrderId(order.id)}
+                        />
+                      ))}
+                      {orders.length === 0 && (
+                        <div className="col-span-full rounded-2xl bg-white p-8 text-center text-xs text-slate-400 shadow-card">
+                          No orders match the current filter.
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Pagination Controls for 200+ orders */}
+                    {pagination.totalPages > 1 && (
+                      <div className="flex items-center justify-between rounded-xl bg-white px-3 py-2 text-xs shadow-card">
+                        <span className="text-slate-500">
+                          Page {pagination.page} of {pagination.totalPages} ({pagination.total} total)
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={currentPage <= 1}
+                            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                            className="inline-flex items-center gap-1 rounded-lg border border-lavender-200 px-2.5 py-1 font-semibold text-slate-600 hover:bg-lavender-100 disabled:opacity-40"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" />
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            disabled={currentPage >= pagination.totalPages}
+                            onClick={() =>
+                              setCurrentPage((p) => Math.min(pagination.totalPages, p + 1))
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-lavender-200 px-2.5 py-1 font-semibold text-slate-600 hover:bg-lavender-100 disabled:opacity-40"
+                          >
+                            Next
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -613,7 +709,7 @@ export default function AdminDashboard() {
             </section>
 
             {/* Right Column: Detail Panel */}
-            <section className="overflow-y-auto lg:col-span-7">
+            <section className="lg:col-span-7 lg:overflow-y-auto">
               {activeTab === 'riders' ? (
                 <RiderDetailPanel
                   rider={selectedRider}
@@ -628,6 +724,12 @@ export default function AdminDashboard() {
                   riders={riders}
                   onAccept={handleAcceptOrder}
                   onCancel={handleCancelOrder}
+                  onPingRider={(order) =>
+                    showToast(
+                      `Ping sent to ${order.rider_name} for Order #${order.id}`,
+                      'success'
+                    )
+                  }
                   actionLoadingId={actionLoadingId}
                 />
               )}
