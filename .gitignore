@@ -1,5 +1,12 @@
 node_modules/
-dist/
 .env
+.env.*
+!.env.example
+dist/
+build/
+coverage/
 *.log
 .DS_Store
+postgres_data/
+pgdata/
+data/
