@@ -1,15 +1,17 @@
 const db = require('../config/db');
+const { assertOrderOwnership } = require('../middleware/auth');
 const {
   ORDER_STATUSES,
   AppError,
-  assertTransition,
-  assertCanCancel,
+  transitionOrder,
 } = require('./orderStateMachine');
 const {
   ORDER_FULL_SELECT,
   getFormattedOrder,
   getFormattedRider,
+  syncRiderAvailabilityInTx,
   assignNearestRiderInTx,
+  assignWaitingAcceptedOrders,
 } = require('./assignment.service');
 const { emitOrderEvent, emitRiderUpdated } = require('./socket.service');
 
@@ -64,7 +66,7 @@ async function createOrder(input) {
   return formatted;
 }
 
-async function listOrders({ status, riderId, search, activeOnly } = {}) {
+async function listOrders({ status, riderId, search, activeOnly, page = 1, limit = 50 } = {}) {
   const conditions = [];
   const params = [];
 
@@ -93,11 +95,38 @@ async function listOrders({ status, riderId, search, activeOnly } = {}) {
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const { rows } = await db.query(
-    `${ORDER_FULL_SELECT} ${whereClause} ORDER BY o.created_at DESC, o.id DESC`,
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(250, Math.max(1, Number(limit) || 50));
+  const offset = (safePage - 1) * safeLimit;
+
+  const countRes = await db.query(
+    `SELECT COUNT(*)::int AS total
+     FROM orders o
+     JOIN stores s ON s.id = o.store_id
+     LEFT JOIN riders r ON r.id = o.rider_id
+     LEFT JOIN users u ON u.id = r.user_id
+     ${whereClause}`,
     params
   );
-  return rows;
+  const total = countRes.rows[0]?.total || 0;
+
+  const listParams = [...params, safeLimit, offset];
+  const { rows } = await db.query(
+    `${ORDER_FULL_SELECT} ${whereClause}
+     ORDER BY o.created_at DESC, o.id DESC
+     LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams
+  );
+
+  return {
+    orders: rows,
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+    },
+  };
 }
 
 async function getOrderById(orderId, user) {
@@ -111,10 +140,7 @@ async function getOrderById(orderId, user) {
     throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   }
 
-  if (user.role === 'RIDER' && order.rider_id !== user.riderId) {
-    throw new AppError('You can only view your own assigned orders', 403, 'FORBIDDEN');
-  }
-
+  assertOrderOwnership(order, user);
   return order;
 }
 
@@ -125,22 +151,11 @@ async function acceptOrder(orderId) {
   }
 
   const result = await db.withTransaction(async (client) => {
-    const existingRes = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [id]);
-    if (existingRes.rows.length === 0) {
-      throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
-    }
-
-    const existing = existingRes.rows[0];
-    assertTransition(existing.status, ORDER_STATUSES.ACCEPTED);
-
-    const acceptedRes = await client.query(
-      `UPDATE orders
-       SET status = $1, accepted_at = NOW()
-       WHERE id = $2
-       RETURNING *`,
-      [ORDER_STATUSES.ACCEPTED, id]
+    const { order: acceptedOrder } = await transitionOrder(
+      client,
+      id,
+      ORDER_STATUSES.ACCEPTED
     );
-    const acceptedOrder = acceptedRes.rows[0];
 
     const assignment = await assignNearestRiderInTx(client, acceptedOrder);
     const formattedOrder = await getFormattedOrder(client, id);
@@ -165,28 +180,30 @@ async function cancelOrder(orderId) {
     throw new AppError('Invalid order ID', 400, 'VALIDATION_ERROR');
   }
 
-  const cancelledOrder = await db.withTransaction(async (client) => {
-    const existingRes = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [id]);
-    if (existingRes.rows.length === 0) {
-      throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
-    }
-
-    const existing = existingRes.rows[0];
-    assertCanCancel(existing.status);
-    assertTransition(existing.status, ORDER_STATUSES.CANCELLED);
-
-    await client.query(
-      `UPDATE orders
-       SET status = $1, cancelled_at = NOW()
-       WHERE id = $2`,
-      [ORDER_STATUSES.CANCELLED, id]
+  const result = await db.withTransaction(async (client) => {
+    const { previousRiderId } = await transitionOrder(
+      client,
+      id,
+      ORDER_STATUSES.CANCELLED
     );
 
-    return getFormattedOrder(client, id);
+    let freedRider = null;
+    if (previousRiderId) {
+      await syncRiderAvailabilityInTx(client, previousRiderId);
+      freedRider = await getFormattedRider(client, previousRiderId);
+    }
+
+    const formattedOrder = await getFormattedOrder(client, id);
+    return { order: formattedOrder, freedRider };
   });
 
-  emitOrderEvent('order:updated', cancelledOrder);
-  return cancelledOrder;
+  emitOrderEvent('order:updated', result.order);
+  if (result.freedRider) {
+    emitRiderUpdated(result.freedRider);
+    await assignWaitingAcceptedOrders();
+  }
+
+  return result.order;
 }
 
 module.exports = {

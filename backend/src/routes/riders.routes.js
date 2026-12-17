@@ -1,6 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
 const { authenticate, requireRole } = require('../middleware/auth');
+const { idParamSchema, validateParams } = require('../middleware/validate');
 const { ACTIVE_RIDER_STATUSES, AppError } = require('../services/orderStateMachine');
 const { ORDER_FULL_SELECT } = require('../services/assignment.service');
 
@@ -64,7 +65,7 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-router.get('/:id', async (req, res, next) => {
+router.get('/:id', validateParams(idParamSchema), async (req, res, next) => {
   try {
     const riderId = Number(req.params.id);
     if (!Number.isInteger(riderId) || riderId <= 0) {
