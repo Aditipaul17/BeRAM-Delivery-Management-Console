@@ -36,16 +36,18 @@ async function request(path, options = {}) {
 
 export const api = {
   login: (email, password) =>
-    request('/api/login', {
+    request('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
-  me: () => request('/api/me'),
+  me: () => request('/auth/me'),
   getOrders: (params = {}) => {
     const qs = new URLSearchParams();
     if (params.status) qs.set('status', params.status);
     if (params.search) qs.set('search', params.search);
     if (params.activeOnly !== undefined) qs.set('activeOnly', String(params.activeOnly));
+    if (params.page) qs.set('page', String(params.page));
+    if (params.limit) qs.set('limit', String(params.limit));
     const query = qs.toString();
     return request(`/api/orders${query ? `?${query}` : ''}`);
   },
