@@ -1,6 +1,7 @@
 import { io } from 'socket.io-client';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const SOCKET_BASE = (import.meta.env.VITE_SOCKET_URL || API_BASE).replace(/\/$/, '');
 
 export function getApiUrl(path) {
   if (!API_BASE) return path;
@@ -66,7 +67,7 @@ export const api = {
 };
 
 export function createSocketConnection(token) {
-  const socketUrl = API_BASE || undefined;
+  const socketUrl = SOCKET_BASE || undefined;
   return io(socketUrl, {
     auth: { token },
     transports: ['websocket', 'polling'],
