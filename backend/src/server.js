@@ -27,7 +27,7 @@ async function startServer() {
   const shutdown = async (signal) => {
     console.log(`[server] Received ${signal}, shutting down gracefully...`);
     stopAutoCancelJob();
-    stopRiderSimulationJob();
+    await stopRiderSimulationJob();
     httpServer.close(async () => {
       await pool.end();
       process.exit(0);
