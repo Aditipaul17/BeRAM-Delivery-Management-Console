@@ -29,11 +29,12 @@ const ALLOWED_TRANSITIONS = Object.freeze({
 });
 
 class AppError extends Error {
-  constructor(message, statusCode = 400, code = 'BAD_REQUEST') {
+  constructor(message, statusCode = 400, code = 'BAD_REQUEST', details = null) {
     super(message);
     this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -70,6 +71,80 @@ function assertCanCancel(status) {
   }
 }
 
+/**
+ * SINGLE SOURCE OF TRUTH for all order status mutations.
+ * Every endpoint, background job, and the simulation loop MUST go through `transitionOrder`.
+ *
+ * Inside the caller's DB transaction:
+ *  1. Locks the order row (`FOR UPDATE`).
+ *  2. Validates the transition with `assertTransition` (and `assertCanCancel` for cancels).
+ *  3. Updates status, relevant lifecycle timestamp, and rider_id when assigning/cancelling.
+ */
+async function transitionOrder(client, orderId, toStatus, options = {}) {
+  const { riderId = undefined } = options;
+
+  const existingRes = await client.query(
+    'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+    [orderId]
+  );
+  if (existingRes.rows.length === 0) {
+    throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+  }
+
+  const currentOrder = existingRes.rows[0];
+  if (toStatus === ORDER_STATUSES.CANCELLED) {
+    assertCanCancel(currentOrder.status);
+  }
+  assertTransition(currentOrder.status, toStatus);
+
+  let nextRiderId = currentOrder.rider_id;
+  if (toStatus === ORDER_STATUSES.RIDER_ASSIGNED) {
+    if (!riderId) {
+      throw new AppError(
+        'riderId is required when transitioning to rider_assigned',
+        400,
+        'RIDER_REQUIRED'
+      );
+    }
+    nextRiderId = riderId;
+  } else if (toStatus === ORDER_STATUSES.CANCELLED) {
+    nextRiderId = null;
+  }
+
+  const timestampColumnMap = {
+    [ORDER_STATUSES.ACCEPTED]: 'accepted_at',
+    [ORDER_STATUSES.PICKED_UP]: 'picked_up_at',
+    [ORDER_STATUSES.DELIVERED]: 'delivered_at',
+    [ORDER_STATUSES.CANCELLED]: 'cancelled_at',
+  };
+  const timestampCol = timestampColumnMap[toStatus];
+
+  let updatedRes;
+  if (timestampCol) {
+    updatedRes = await client.query(
+      `UPDATE orders
+       SET status = $1, rider_id = $2, ${timestampCol} = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [toStatus, nextRiderId, orderId]
+    );
+  } else {
+    updatedRes = await client.query(
+      `UPDATE orders
+       SET status = $1, rider_id = $2
+       WHERE id = $3
+       RETURNING *`,
+      [toStatus, nextRiderId, orderId]
+    );
+  }
+
+  return {
+    order: updatedRes.rows[0],
+    previousStatus: currentOrder.status,
+    previousRiderId: currentOrder.rider_id,
+  };
+}
+
 module.exports = {
   ORDER_STATUSES,
   ACTIVE_RIDER_STATUSES,
@@ -81,4 +156,5 @@ module.exports = {
   assertTransition,
   canCancel,
   assertCanCancel,
+  transitionOrder,
 };
