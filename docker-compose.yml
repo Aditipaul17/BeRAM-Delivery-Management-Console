@@ -33,11 +33,12 @@ services:
       DB_SSL: "false"
       JWT_SECRET: super-secret-docker-jwt-key-change-me
       JWT_EXPIRES_IN: 12h
-      CORS_ORIGIN: http://localhost:3000,http://localhost:5173
+      FRONTEND_URL: http://localhost:3000,http://localhost:5173
       AUTO_CANCEL_SECONDS: 120
       AUTO_CANCEL_INTERVAL_MS: 5000
       SIMULATION_INTERVAL_MS: 1000
       RIDER_STEP_KM: 0.25
+      PERSIST_POSITION_EVERY_TICKS: 2
     ports:
       - "5000:5000"
 
