@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { CheckCircle2, XCircle, Clock, Store, User, Navigation } from 'lucide-react';
+import {
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Store,
+  User,
+  Navigation,
+  MessageSquare,
+} from 'lucide-react';
 import { RouteChip, ExactStatusPill } from './StatusBadge';
 import LiveMap from './LiveMap';
 import {
@@ -35,6 +43,7 @@ export default function OrderDetailPanel({
   riders = [],
   onAccept,
   onCancel,
+  onPingRider,
   actionLoadingId = null,
 }) {
   const [activeTab, setActiveTab] = useState('route');
@@ -61,24 +70,24 @@ export default function OrderDetailPanel({
   const riderLoad = assignedRider ? assignedRider.active_orders_count || 0 : 0;
 
   return (
-    <div className="flex h-full flex-col rounded-2xl bg-white p-5 shadow-soft">
+    <div className="flex h-full flex-col rounded-2xl bg-white p-4 shadow-soft sm:p-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-lavender-200 pb-4">
-        <div className="flex items-center gap-3">
-          <h2 className="font-display text-xl font-bold tracking-tight text-slate-900">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="font-display text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
             {formatOrderCode(order.id)}
           </h2>
           <RouteChip status={order.status} />
           <ExactStatusPill status={order.status} />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {canAccept && (
             <button
               type="button"
               disabled={isBusy}
               onClick={() => onAccept(order.id)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-coral-500 px-4 py-2 text-xs font-semibold text-white shadow-coral transition hover:bg-coral-600 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-coral-500 px-3.5 py-2 text-xs font-semibold text-white shadow-coral transition hover:bg-coral-600 disabled:opacity-50"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               {isBusy ? 'Accepting...' : 'Accept Order'}
@@ -95,11 +104,21 @@ export default function OrderDetailPanel({
               Cancel Order
             </button>
           )}
+          {order.rider_id && (
+            <button
+              type="button"
+              onClick={() => onPingRider && onPingRider(order)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-coral-200 bg-coral-50 px-3.5 py-2 text-xs font-semibold text-coral-600 transition hover:bg-coral-100"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Message Rider
+            </button>
+          )}
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="mt-3 flex gap-5 border-b border-lavender-200 text-xs font-semibold">
+      <div className="mt-3 flex gap-5 overflow-x-auto border-b border-lavender-200 text-xs font-semibold">
         {[
           { id: 'route', label: 'Shipping & Route' },
           { id: 'timeline', label: 'Order Timeline' },
@@ -109,7 +128,7 @@ export default function OrderDetailPanel({
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id)}
-            className={`border-b-2 pb-2.5 transition ${
+            className={`shrink-0 border-b-2 pb-2.5 transition ${
               activeTab === tab.id
                 ? 'border-coral-500 text-slate-900'
                 : 'border-transparent text-slate-400 hover:text-slate-700'
@@ -124,7 +143,7 @@ export default function OrderDetailPanel({
       <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-0.5">
         {activeTab === 'route' && (
           <>
-            {/* Progress / Capacity Visual Bar */}
+            {/* Coral Progress Bar */}
             <div className="rounded-2xl bg-lavender-50 p-4">
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-700">
@@ -137,7 +156,9 @@ export default function OrderDetailPanel({
               <div className="h-7 w-full overflow-hidden rounded-xl bg-white p-1 shadow-inner">
                 <div
                   className="flex h-full items-center justify-end rounded-lg bg-gradient-to-r from-coral-400 to-coral-500 px-2.5 text-[11px] font-bold text-white transition-all duration-500"
-                  style={{ width: `${Math.max(progress, order.status === 'cancelled' ? 0 : 12)}%` }}
+                  style={{
+                    width: `${Math.max(progress, order.status === 'cancelled' ? 0 : 12)}%`,
+                  }}
                 >
                   {progress > 0 && `${progress}%`}
                 </div>
