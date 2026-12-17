@@ -1,9 +1,15 @@
 const { Pool } = require('pg');
 const config = require('./env');
 
+// Enable SSL automatically when DB_SSL=true or when connecting to Render / sslmode=require
+const shouldUseSsl =
+  config.dbSsl ||
+  /sslmode=require/i.test(config.databaseUrl) ||
+  /render\.com/i.test(config.databaseUrl);
+
 const pool = new Pool({
   connectionString: config.databaseUrl,
-  ssl: config.dbSsl ? { rejectUnauthorized: false } : false,
+  ssl: shouldUseSsl ? { rejectUnauthorized: false } : false,
 });
 
 pool.on('error', (err) => {
@@ -14,6 +20,10 @@ async function query(text, params) {
   return pool.query(text, params);
 }
 
+/**
+ * Executes a callback inside a single PostgreSQL ACID transaction.
+ * Automatically commits on success and rolls back on any thrown error.
+ */
 async function withTransaction(fn) {
   const client = await pool.connect();
   try {
@@ -25,7 +35,7 @@ async function withTransaction(fn) {
     try {
       await client.query('ROLLBACK');
     } catch (rollbackErr) {
-      console.error('Rollback failed:', rollbackErr);
+      console.error('Transaction rollback failed:', rollbackErr);
     }
     throw err;
   } finally {
