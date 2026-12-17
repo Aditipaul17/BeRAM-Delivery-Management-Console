@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Bike, ShieldCheck, ArrowRight } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
@@ -8,6 +8,16 @@ export default function LoginPage() {
   const [password, setPassword] = useState('Admin@123');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [wakingUp, setWakingUp] = useState(false);
+
+  useEffect(() => {
+    if (!loading) {
+      setWakingUp(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setWakingUp(true), 2500);
+    return () => clearTimeout(timer);
+  }, [loading]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -73,6 +83,12 @@ export default function LoginPage() {
         {error && (
           <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-600">
             {error}
+          </div>
+        )}
+
+        {wakingUp && !error && (
+          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-800">
+            Server is waking up... (free-tier cold start can take up to 50s)
           </div>
         )}
 
